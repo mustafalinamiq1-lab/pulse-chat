@@ -1,12 +1,11 @@
 # Render Blueprint – https://render.com/docs/blueprint-spec
-# Persistent disk keeps accounts & messages across deploys/restarts (requires a paid instance).
-# For a free test (data is wiped on every restart/sleep) change `plan: starter` to `plan: free`
-# and delete the `disk:` block.
+# Free plan: no card needed. Filesystem is ephemeral (accounts/messages reset on every restart/redeploy).
+# A built-in keep-alive (server.js) plus .github/workflows/keepalive.yml stop the 15-minute idle sleep.
 services:
   - type: web
     name: pulse-chat
     runtime: node
-    plan: starter
+    plan: free
     buildCommand: npm install --omit=dev
     startCommand: npm start
     healthCheckPath: /health
@@ -14,9 +13,3 @@ services:
     envVars:
       - key: NODE_VERSION
         value: 22
-      - key: DATA_DIR
-        value: /var/data
-    disk:
-      name: chat-data
-      mountPath: /var/data
-      sizeGB: 1
