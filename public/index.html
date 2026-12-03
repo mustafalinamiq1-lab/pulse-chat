@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#2b7cd3">
+  <title>Pulse Chat</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='32' fill='%232b7cd3'/%3E%3Cpath d='M16 44l4-9a14 14 0 1 1 7 7z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- ============ AUTH ============ -->
+<section id="auth" class="auth hidden">
+  <form id="authForm" class="auth-card" autocomplete="on">
+    <div class="logo">
+      <svg viewBox="0 0 64 64" width="64" height="64"><circle cx="32" cy="32" r="32" fill="#2b7cd3"/><path d="M16 44l4-9a14 14 0 1 1 7 7z" fill="#fff"/></svg>
+    </div>
+    <h1>Pulse Chat</h1>
+    <p class="muted">Fast, free, real-time messaging for everyone.</p>
+    <div class="tabs">
+      <button type="button" id="tabLogin" class="tab active">Sign in</button>
+      <button type="button" id="tabRegister" class="tab">Create account</button>
+    </div>
+    <label>Username
+      <input id="authUser" name="username" autocomplete="username" maxlength="20" placeholder="e.g. alex_99" required>
+    </label>
+    <label>Password
+      <input id="authPass" name="password" type="password" autocomplete="current-password" placeholder="••••••" required>
+    </label>
+    <div id="authError" class="error" role="alert"></div>
+    <button id="authSubmit" class="btn primary" type="submit">Sign in</button>
+  </form>
+</section>
+
+<!-- ============ APP ============ -->
+<main id="app" class="app hidden">
+  <aside id="sidebar" class="sidebar">
+    <header class="side-head">
+      <button id="meBtn" class="avatar sm" title="Your profile"></button>
+      <div class="search">
+        <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M15.5 14h-.8l-.3-.3A6.5 6.5 0 1 0 14 15.5l.3.3v.8l5 5 1.5-1.5-5-5zm-6 0a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z"/></svg>
+        <input id="search" placeholder="Search chats and people" autocomplete="off">
+      </div>
+      <button id="menuBtn" class="icon-btn" title="Menu" aria-label="Menu">
+        <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M12 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm0 2a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm0 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/></svg>
+      </button>
+      <div id="menu" class="popup menu hidden">
+        <button data-act="newGroup">👥 New group</button>
+        <button data-act="browse">🔎 Browse groups</button>
+        <button data-act="theme">🌓 Toggle dark mode</button>
+        <button data-act="sound">🔔 Toggle sounds</button>
+        <button data-act="logout">🚪 Log out</button>
+      </div>
+    </header>
+    <div id="chatList" class="chat-list" role="list"></div>
+    <div id="connection" class="conn hidden">Connecting…</div>
+  </aside>
+
+  <section id="main" class="main">
+    <div id="empty" class="empty">
+      <div class="empty-badge">Pulse Chat</div>
+      <p>Select a chat to start messaging</p>
+    </div>
+
+    <div id="chat" class="chat hidden">
+      <header class="chat-head">
+        <button id="backBtn" class="icon-btn back" aria-label="Back">
+          <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M20 11H7.8l5.6-5.6L12 4l-8 8 8 8 1.4-1.4L7.8 13H20z"/></svg>
+        </button>
+        <div id="chatAvatar" class="avatar"></div>
+        <div class="chat-title">
+          <div id="chatName" class="name"></div>
+          <div id="chatSub" class="sub"></div>
+        </div>
+        <button id="leaveBtn" class="icon-btn hidden" title="Leave group">Leave</button>
+      </header>
+
+      <div id="messages" class="messages" tabindex="0"></div>
+      <button id="toBottom" class="to-bottom hidden" aria-label="Scroll to latest">⌄<span id="toBottomBadge" class="badge hidden"></span></button>
+
+      <div id="replyBar" class="reply-bar hidden">
+        <div class="reply-text"><b id="replyWho"></b><span id="replyTxt"></span></div>
+        <button id="replyCancel" class="icon-btn" aria-label="Cancel reply">✕</button>
+      </div>
+
+      <footer class="composer">
+        <div class="emoji-wrap">
+          <button id="emojiBtn" class="icon-btn" title="Emoji" aria-label="Emoji">😊</button>
+          <div id="emojiPanel" class="popup emoji hidden"></div>
+        </div>
+        <button id="attachBtn" class="icon-btn" title="Send a photo" aria-label="Attach photo">
+          <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M16.5 6v11.5a4 4 0 0 1-8 0V5a2.5 2.5 0 0 1 5 0v10.5a1 1 0 0 1-2 0V6H10v9.5a2.5 2.5 0 0 0 5 0V5a4 4 0 0 0-8 0v12.5a5.5 5.5 0 0 0 11 0V6z"/></svg>
+        </button>
+        <input id="file" type="file" accept="image/*" hidden>
+        <textarea id="input" rows="1" placeholder="Message" maxlength="4000"></textarea>
+        <button id="sendBtn" class="send" title="Send" aria-label="Send">
+          <svg viewBox="0 0 24 24" width="22" height="22"><path fill="currentColor" d="M2 21l21-9L2 3v7l15 2-15 2z"/></svg>
+        </button>
+      </footer>
+    </div>
+  </section>
+</main>
+
+<!-- ============ MODALS ============ -->
+<div id="modal" class="modal hidden">
+  <div class="modal-card" role="dialog" aria-modal="true">
+    <h2 id="modalTitle"></h2>
+    <div id="modalBody"></div>
+    <div class="modal-actions" id="modalActions"></div>
+  </div>
+</div>
+
+<div id="lightbox" class="lightbox hidden"><img alt=""></div>
+<div id="toast" class="toast hidden"></div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
