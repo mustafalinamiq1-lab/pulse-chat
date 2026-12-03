@@ -354,6 +354,15 @@ io.on('connection', (socket) => {
   });
 });
 
+// Keep-alive: Render's free plan sleeps after 15 min without inbound traffic.
+// Pinging our own public URL every 10 min counts as traffic and prevents that.
+const KEEPALIVE_URL = process.env.KEEPALIVE_URL || process.env.RENDER_EXTERNAL_URL;
+if (KEEPALIVE_URL && typeof fetch === 'function') {
+  const ping = () => fetch(KEEPALIVE_URL.replace(/\/$/, '') + '/health').catch(() => {});
+  setInterval(ping, 10 * 60 * 1000).unref();
+  console.log('  Keep-alive pinging ' + KEEPALIVE_URL + ' every 10 min');
+}
+
 server.listen(PORT, '0.0.0.0', () => {
   console.log('\n  Pulse Chat is running!\n');
   console.log('  On this computer:   http://localhost:' + PORT);
