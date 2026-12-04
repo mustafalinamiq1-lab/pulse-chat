@@ -17,12 +17,12 @@ const MAX_IMAGE = 2_500_000; // chars of data URL
 
 /* ------------------------------ persistence ------------------------------ */
 fs.mkdirSync(DATA_DIR, { recursive: true });
-let db = { users: {}, groups: {}, messages: {} };
+let db = { users: {}, groups: {}, messages: {}, reports: [] };
 try {
   db = Object.assign(db, JSON.parse(fs.readFileSync(DB_FILE, 'utf8')));
 } catch (_) { /* first run */ }
 if (!db.groups.lobby) {
-  db.groups.lobby = { id: 'lobby', name: 'Everyone', about: 'Public lobby – everybody is welcome here', members: Object.keys(db.users), owner: null, created: Date.now() };
+  db.groups.lobby = { id: 'lobby', name: 'Everyone', about: 'Public lobby – join to talk with everyone', members: [], owner: null, created: Date.now() };
 }
 let saveTimer = null;
 function save() {
@@ -76,8 +76,11 @@ function replyPreview(chatId, id) {
   return { id: r.id, from: db.users[r.from] ? db.users[r.from].name : r.from, text: r.deleted ? 'Deleted message' : (r.text || (r.image ? '📷 Photo' : '')) .slice(0, 120) };
 }
 
+// does `viewer` have `from` on their block list?
+const hasBlocked = (viewer, from) => viewer !== from && !!db.users[viewer] && (db.users[viewer].blocked || []).includes(from);
+
 function chatSummary(chatId, me) {
-  const list = db.messages[chatId] || [];
+  const list = (db.messages[chatId] || []).filter((m) => !hasBlocked(me, m.from));
   const last = list[list.length - 1];
   const unread = list.filter((m) => m.from !== me && !m.deleted && !m.readBy.includes(me)).length;
   let info;
@@ -95,7 +98,7 @@ function chatSummary(chatId, me) {
 function userChats(me) {
   const ids = new Set();
   for (const g of Object.values(db.groups)) if (g.members.includes(me)) ids.add('g:' + g.id);
-  for (const id of Object.keys(db.messages)) if (id.startsWith('dm:') && id.slice(3).split('|').includes(me)) ids.add(id);
+  for (const id of Object.keys(db.messages)) if (id.startsWith('dm:') && db.messages[id].length > 0 && id.slice(3).split('|').includes(me)) ids.add(id);
   return [...ids].filter(chatExists).map((id) => chatSummary(id, me));
 }
 
@@ -104,6 +107,12 @@ const app = express();
 app.disable('x-powered-by');
 app.use(express.static(path.join(__dirname, 'public'), { maxAge: 0 }));
 app.get('/health', (_req, res) => res.json({ ok: true, users: Object.keys(db.users).length }));
+// Moderation: set ADMIN_KEY in the environment, then open /admin/reports?key=<ADMIN_KEY>
+app.get('/admin/reports', (req, res) => {
+  const k = process.env.ADMIN_KEY;
+  if (!k || String(req.query.key || '') !== k) return res.status(404).end();
+  res.json((db.reports || []).slice().reverse());
+});
 const server = http.createServer(app);
 const io = new Server(server, { maxHttpBufferSize: 4e6, cors: { origin: true } });
 
@@ -117,7 +126,7 @@ function markDelivered(me) {
   for (const chatId of Object.keys(db.messages)) {
     if (!chatMembers(chatId).includes(me)) continue;
     for (const m of db.messages[chatId]) {
-      if (m.from !== me && !m.deliveredTo.includes(me)) {
+      if (m.from !== me && !hasBlocked(me, m.from) && !m.deliveredTo.includes(me)) {
         m.deliveredTo.push(me);
         const t = (touched[m.from + '|' + chatId] = touched[m.from + '|' + chatId] || { from: m.from, chatId, ids: [] });
         t.ids.push(m.id);
@@ -187,7 +196,6 @@ io.on('connection', (socket) => {
       const k = key(name);
       if (db.users[k]) return ack({ ok: false, error: 'That username is taken' });
       db.users[k] = { name, pass: await bcrypt.hash(pass, 10), tokens: [], created: Date.now(), lastSeen: Date.now(), bio: '' };
-      db.groups.lobby.members.push(k);
       const token = issueToken(k);
       save();
       io.emit('user:new', publicUser(db.users[k]));
@@ -235,6 +243,7 @@ io.on('connection', (socket) => {
     ack({
       ok: true,
       me: publicUser(db.users[me]),
+      blocked: (db.users[me].blocked || []).map((k) => (db.users[k] ? db.users[k].name : k)),
       chats: userChats(me),
       users: Object.values(db.users).map(publicUser),
       groups: Object.values(db.groups).filter((g) => !g.members.includes(me)).map((g) => ({ id: 'g:' + g.id, title: g.name, about: g.about || '', members: g.members.length })),
@@ -243,7 +252,7 @@ io.on('connection', (socket) => {
 
   socket.on('history', guard(({ chatId, before }, ack) => {
     if (!chatMembers(String(chatId)).includes(me)) return ack({ ok: false });
-    let list = db.messages[chatId] || [];
+    let list = (db.messages[chatId] || []).filter((m) => !hasBlocked(me, m.from));
     if (before) list = list.filter((m) => m.ts < before);
     const page = list.slice(-60);
     ack({ ok: true, hasMore: list.length > page.length, messages: page.map((m) => Object.assign(msgView(m), { reply: m.replyTo ? replyPreview(chatId, m.replyTo) : null })) });
@@ -259,14 +268,20 @@ io.on('connection', (socket) => {
     } else image = null;
     if (!text && !image) return ack({ ok: false, error: 'Empty message' });
     const members = chatMembers(chatId);
+    if (chatId.startsWith('dm:')) {
+      const other = members.find((k) => k !== me) || me;
+      if ((db.users[me].blocked || []).includes(other)) return ack({ ok: false, error: 'You blocked this user. Unblock to send messages.' });
+      if (hasBlocked(other, me)) return ack({ ok: false, error: "You can't send messages to this user." });
+    }
     const m = { id: uid(), chatId, from: me, text, image, replyTo: replyTo && replyPreview(chatId, String(replyTo)) ? String(replyTo) : null, ts: Date.now(), deliveredTo: [], readBy: [] };
-    for (const k of members) if (k !== me && isOnline(k)) m.deliveredTo.push(k);
+    const receivers = members.filter((k) => k === me || !hasBlocked(k, me)); // people who blocked the sender never see it
+    for (const k of receivers) if (k !== me && isOnline(k)) m.deliveredTo.push(k);
     (db.messages[chatId] = db.messages[chatId] || []).push(m);
     save();
     const view = Object.assign(msgView(m), { reply: m.replyTo ? replyPreview(chatId, m.replyTo) : null });
     // make sure a brand-new DM shows up for the recipient
     const summaryFor = (k) => chatSummary(chatId, k);
-    for (const k of members) io.to('u:' + k).emit('message', { message: view, chat: summaryFor(k) });
+    for (const k of receivers) io.to('u:' + k).emit('message', { message: view, chat: summaryFor(k) });
     ack({ ok: true, message: view, tmp });
   }));
 
@@ -275,7 +290,7 @@ io.on('connection', (socket) => {
     if (!chatMembers(chatId).includes(me)) return ack({ ok: false });
     const touched = {};
     for (const m of db.messages[chatId] || []) {
-      if (m.from !== me && !m.readBy.includes(me)) {
+      if (m.from !== me && !hasBlocked(me, m.from) && !m.readBy.includes(me)) {
         m.readBy.push(me);
         if (!m.deliveredTo.includes(me)) m.deliveredTo.push(me);
         (touched[m.from] = touched[m.from] || []).push(m.id);
@@ -290,7 +305,7 @@ io.on('connection', (socket) => {
     chatId = String(chatId || '');
     const members = chatMembers(chatId);
     if (!members.includes(me)) return;
-    emitToUsers(members.filter((k) => k !== me), 'typing', { chatId, user: db.users[me].name, typing: !!typing });
+    emitToUsers(members.filter((k) => k !== me && !hasBlocked(k, me)), 'typing', { chatId, user: db.users[me].name, typing: !!typing });
   }));
 
   socket.on('delete', guard(({ chatId, id }, ack) => {
@@ -324,16 +339,57 @@ io.on('connection', (socket) => {
   socket.on('group:join', guard(({ chatId }, ack) => {
     const g = db.groups[String(chatId || '').slice(2)];
     if (!g) return ack({ ok: false, error: 'Group not found' });
-    if (!g.members.includes(me)) { g.members.push(me); save(); }
+    if (!g.members.includes(me)) { g.members.push(me); save(); io.emit('group:count', { id: 'g:' + g.id, members: g.members.length }); }
     ack({ ok: true, chat: chatSummary('g:' + g.id, me) });
   }));
 
   socket.on('group:leave', guard(({ chatId }, ack) => {
     const g = db.groups[String(chatId || '').slice(2)];
-    if (!g || g.id === 'lobby') return ack({ ok: false, error: 'You cannot leave this chat' });
+    if (!g) return ack({ ok: false, error: 'Group not found' });
     g.members = g.members.filter((k) => k !== me);
+    if (!g.members.length && g.id !== 'lobby') {
+      // nobody left: remove the group and its history
+      delete db.groups[g.id];
+      delete db.messages['g:' + g.id];
+      save();
+      io.emit('group:gone', { id: 'g:' + g.id });
+      return ack({ ok: true, listed: null });
+    }
     save();
+    io.emit('group:count', { id: 'g:' + g.id, members: g.members.length });
     ack({ ok: true, listed: { id: 'g:' + g.id, title: g.name, about: g.about || '', members: g.members.length } });
+  }));
+
+  socket.on('block', guard(({ username }, ack) => {
+    const k = key(username);
+    if (!db.users[k] || k === me) return ack({ ok: false, error: 'Invalid user' });
+    const u = db.users[me];
+    u.blocked = u.blocked || [];
+    if (!u.blocked.includes(k)) u.blocked.push(k);
+    save();
+    ack({ ok: true });
+  }));
+
+  socket.on('unblock', guard(({ username }, ack) => {
+    const k = key(username);
+    const u = db.users[me];
+    u.blocked = (u.blocked || []).filter((x) => x !== k);
+    save();
+    ack({ ok: true });
+  }));
+
+  socket.on('report', guard(({ username, chatId, messageId, reason }, ack) => {
+    const k = key(username);
+    if (!db.users[k] || k === me) return ack({ ok: false, error: 'Invalid user' });
+    db.reports = db.reports || [];
+    if (db.reports.some((r) => r.by === me && r.target === k && r.messageId === (messageId || null))) return ack({ ok: true }); // already reported
+    const msg = messageId ? (db.messages[String(chatId)] || []).find((x) => x.id === messageId && x.from === k) : null;
+    const rep = { id: uid(), by: me, target: k, chatId: String(chatId || ''), messageId: msg ? msg.id : null, text: msg ? msg.text.slice(0, 300) : '', hasImage: !!(msg && msg.image), reason: String(reason || 'Other').slice(0, 100), ts: Date.now() };
+    db.reports.push(rep);
+    if (db.reports.length > 500) db.reports.shift();
+    console.log('[REPORT]', JSON.stringify(rep));
+    save();
+    ack({ ok: true });
   }));
 
   socket.on('profile:bio', guard(({ bio }, ack) => {
