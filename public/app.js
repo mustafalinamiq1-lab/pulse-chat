@@ -2,11 +2,12 @@
 'use strict';
 const $ = (s) => document.querySelector(s);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const isMobile = () => window.innerWidth <= 760;
 
 /* ------------------------------ state ------------------------------ */
 const S = {
   me: null, token: localStorage.getItem('pc_token'), username: localStorage.getItem('pc_user'),
-  chats: new Map(), users: new Map(), groups: new Map(),
+  chats: new Map(), users: new Map(), groups: new Map(), blocked: new Set(),
   msgs: new Map(), hasMore: new Map(), typing: new Map(),
   active: null, replyTo: null, unreadWhileAway: 0, newId: null, signedIn: false,
   sound: localStorage.getItem('pc_sound') !== 'off',
@@ -54,7 +55,7 @@ function linkify(text, parent) {
   if (last < text.length) parent.append(text.slice(last));
 }
 let toastT;
-function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.add('hidden'), 2600); }
+function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.add('hidden'), 2800); }
 function beep() {
   if (!S.sound) return;
   try {
@@ -66,6 +67,23 @@ function beep() {
   } catch (_) {}
 }
 const visible = () => document.visibilityState === 'visible' && document.hasFocus();
+
+/* ---- mobile viewport: keep the layout glued to the visible area (on-screen keyboard!) ---- */
+function fitViewport() {
+  const vv = window.visualViewport;
+  document.documentElement.style.setProperty('--app-h', (vv ? vv.height : window.innerHeight) + 'px');
+  if (vv && isMobile()) window.scrollTo(0, 0);
+}
+fitViewport();
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', () => {
+    fitViewport();
+    if (S.active && document.activeElement === $('#input')) { const b = $('#messages'); b.scrollTop = b.scrollHeight; }
+  });
+  window.visualViewport.addEventListener('scroll', fitViewport);
+}
+window.addEventListener('resize', fitViewport);
+window.addEventListener('orientationchange', () => setTimeout(fitViewport, 200));
 
 /* ------------------------------ auth ------------------------------ */
 let mode = 'login';
@@ -102,11 +120,14 @@ socket.on('connect', async () => {
   showAuth();
 });
 socket.on('disconnect', () => { if (S.signedIn) { $('#connection').textContent = 'Connecting…'; $('#connection').classList.remove('hidden'); } });
+// phones suspend background tabs: reconnect as soon as the user comes back
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && !socket.connected) socket.connect(); });
 
 function showAuth() {
   S.signedIn = false;
+  $('#splash').classList.add('hidden');
   $('#app').classList.add('hidden'); $('#auth').classList.remove('hidden');
-  $('#authUser').focus();
+  if (!isMobile()) $('#authUser').focus();
 }
 
 async function startApp() {
@@ -116,13 +137,17 @@ async function startApp() {
   S.chats = new Map(r.chats.map((c) => [c.id, c]));
   S.users = new Map(r.users.map((u) => [key(u.name), u]));
   S.groups = new Map(r.groups.map((g) => [g.id, g]));
+  S.blocked = new Set((r.blocked || []).map(key));
   S.msgs.clear(); S.hasMore.clear();
+  $('#splash').classList.add('hidden');
   $('#auth').classList.add('hidden'); $('#app').classList.remove('hidden');
   avatar($('#meBtn'), S.me.name);
   renderList();
   if (S.active && S.chats.has(S.active)) await openChat(S.active, true);
-  else if (location.hash.startsWith('#u=')) startDM(decodeURIComponent(location.hash.slice(3)));
-  else if (window.innerWidth > 760 && !S.active) { const lobby = S.chats.get('g:lobby'); if (lobby) openChat('g:lobby'); }
+  else {
+    if (S.active) closeChatView();
+    if (location.hash.startsWith('#u=')) startDM(decodeURIComponent(location.hash.slice(3)));
+  }
   updateTitle();
 }
 
@@ -142,7 +167,7 @@ function chatItem(c) {
   const it = el('div', 'item' + (c.id === S.active ? ' active' : ''));
   it.setAttribute('role', 'listitem');
   const av = el('div', 'avatar'); avatar(av, c.title, c.type === 'group');
-  if (c.type === 'dm' && c.peer.online) av.append(el('span', 'dot'));
+  if (c.type === 'dm' && c.peer.online && !S.blocked.has(key(c.title))) av.append(el('span', 'dot'));
   const body = el('div', 'body');
   const r1 = el('div', 'row'); r1.append(el('span', 'title', c.title + (c.type === 'dm' && key(c.title) === key(S.me.name) ? ' (You)' : '')), el('span', 'time', fmtListTime(c.last ? c.last.ts : 0)));
   const r2 = el('div', 'row');
@@ -163,7 +188,7 @@ function renderList() {
   shown.forEach((c) => box.append(chatItem(c)));
   if (q) {
     const dmPeers = new Set([...S.chats.values()].filter((c) => c.type === 'dm').map((c) => key(c.title)));
-    const people = [...S.users.values()].filter((u) => key(u.name).includes(q) && !dmPeers.has(key(u.name)) && key(u.name) !== key(S.me.name));
+    const people = [...S.users.values()].filter((u) => key(u.name).includes(q) && !dmPeers.has(key(u.name)) && key(u.name) !== key(S.me.name) && !S.blocked.has(key(u.name)));
     if (people.length) {
       box.append(el('div', 'section-title', 'People'));
       people.slice(0, 20).forEach((u) => {
@@ -182,9 +207,18 @@ function renderList() {
       });
     }
     if (!shown.length && !people.length && !gs.length) box.append(el('div', 'list-empty', 'Nothing found'));
-  } else if (!shown.length) box.append(el('div', 'list-empty', 'No chats yet. Search for someone above to start chatting.'));
+  } else if (!shown.length) {
+    const e = el('div', 'list-empty'); e.append(el('p', null, 'No chats yet. Find someone to talk to or join a group.'));
+    const row = el('div', 'chips'); row.style.justifyContent = 'center';
+    const a = el('button', 'chip', '💬 Find people'); a.onclick = peopleDialog;
+    const b = el('button', 'chip', '🔎 Browse groups'); b.onclick = browseDialog;
+    row.append(a, b); e.append(row); box.append(e);
+  }
 }
 $('#search').oninput = renderList;
+$('#fab').onclick = peopleDialog;
+$('#emptyPeople').onclick = peopleDialog;
+$('#emptyBrowse').onclick = browseDialog;
 
 async function startDM(name) {
   const r = await emit('dm:open', { username: name });
@@ -198,16 +232,41 @@ async function joinGroup(id) {
   S.groups.delete(id); S.chats.set(r.chat.id, r.chat); $('#search').value = ''; renderList(); openChat(r.chat.id);
 }
 
-/* ------------------------------ open chat ------------------------------ */
+/* ------------------------------ open / close chat ------------------------------ */
+function pushChatState() {
+  // phone "back" gesture/button returns to the chat list instead of leaving the site
+  if (isMobile() && !(history.state && history.state.chat)) history.pushState({ chat: true }, '');
+}
+function closeChatView() {
+  $('#app').classList.remove('in-chat');
+  S.active = null; S.replyTo = null;
+  $('#chat').classList.add('hidden'); $('#empty').classList.remove('hidden');
+  renderList();
+}
+function backToList() {
+  if (history.state && history.state.chat) history.back(); else closeChatView();
+}
+window.addEventListener('popstate', () => { if (S.active && $('#app').classList.contains('in-chat')) closeChatView(); });
+$('#backBtn').onclick = backToList;
+
+function updateComposer() {
+  const c = S.chats.get(S.active);
+  const blocked = !!(c && c.type === 'dm' && S.blocked.has(key(c.title)));
+  $('#composer').classList.toggle('hidden', blocked);
+  $('#blockedBar').classList.toggle('hidden', !blocked);
+  if (blocked) $('#replyBar').classList.add('hidden');
+}
+
 async function openChat(id, force) {
   const c = S.chats.get(id); if (!c) return;
   if (S.active !== id) { S.replyTo = null; $('#replyBar').classList.add('hidden'); }
   S.active = id;
   $('#empty').classList.add('hidden'); $('#chat').classList.remove('hidden');
   $('#app').classList.add('in-chat');
+  pushChatState();
   avatar($('#chatAvatar'), c.title, c.type === 'group');
   $('#chatName').textContent = c.title;
-  $('#leaveBtn').classList.toggle('hidden', !(c.type === 'group' && !c.isLobby));
+  updateComposer();
   updateHeader();
   if (!S.msgs.has(id) || force) {
     $('#messages').textContent = '';
@@ -218,7 +277,7 @@ async function openChat(id, force) {
   renderMessages(true);
   markRead();
   renderList();
-  if (window.innerWidth > 760) $('#input').focus();
+  if (!isMobile()) $('#input').focus();
 }
 
 function updateHeader() {
@@ -245,6 +304,24 @@ function statusOf(m, c) {
   return 'sent';
 }
 
+function attachSwipeToReply(w, m) {
+  let sx = 0, sy = 0, dx = 0, on = false, lock = false;
+  w.addEventListener('touchstart', (e) => { const t = e.touches[0]; sx = t.clientX; sy = t.clientY; dx = 0; on = true; lock = false; }, { passive: true });
+  w.addEventListener('touchmove', (e) => {
+    if (!on) return;
+    const t = e.touches[0], x = t.clientX - sx, y = t.clientY - sy;
+    if (!lock && Math.abs(y) > 12 && Math.abs(y) > Math.abs(x)) { on = false; return; } // vertical scroll wins
+    if (x < -8) { lock = true; dx = Math.max(x, -80); w.style.transition = 'none'; w.style.transform = `translateX(${dx}px)`; }
+  }, { passive: true });
+  const end = () => {
+    if (!lock && !dx) { on = false; return; }
+    on = false; w.style.transition = ''; w.style.transform = '';
+    if (dx < -56) { setReply(m); if (navigator.vibrate) navigator.vibrate(10); }
+    dx = 0; lock = false;
+  };
+  w.addEventListener('touchend', end); w.addEventListener('touchcancel', end);
+}
+
 function buildMsg(m, prev, next, c) {
   const mine = m.from === S.me.name;
   const grp = c.type === 'group';
@@ -256,15 +333,15 @@ function buildMsg(m, prev, next, c) {
   if (endsRun) w.classList.add('last');
   if (m.id === S.newId) { w.style.animation = 'pop .14s ease-out'; S.newId = null; }
   const b = el('div', 'bubble');
-  if (grp && !mine && startsRun) { const s = el('div', 'sender', m.from); s.style.color = color(m.from); s.onclick = () => startDM(m.from); b.append(s); }
+  if (grp && !mine && startsRun) { const s = el('div', 'sender', m.from); s.style.color = color(m.from); s.onclick = (e) => { e.stopPropagation(); userSheet(m.from); }; b.append(s); }
   if (m.deleted) {
     b.append(el('div', 'text deleted', '🚫 This message was deleted'));
   } else {
     if (m.reply) {
       const q = el('div', 'quote'); q.append(el('b', null, m.reply.from), el('span', null, m.reply.text || ''));
-      q.onclick = () => jumpTo(m.reply.id); b.append(q);
+      q.onclick = (e) => { e.stopPropagation(); jumpTo(m.reply.id); }; b.append(q);
     }
-    if (m.image) { const img = el('img', 'photo'); img.src = m.image; img.alt = 'photo'; img.loading = 'lazy'; img.onclick = () => openLightbox(m.image); b.append(img); }
+    if (m.image) { const img = el('img', 'photo'); img.src = m.image; img.alt = 'photo'; img.loading = 'lazy'; img.onclick = (e) => { e.stopPropagation(); openLightbox(m.image); }; b.append(img); }
     if (m.text) { const t = el('div', 'text'); linkify(m.text, t); b.append(t); }
   }
   const meta = el('span', 'meta'); meta.append(fmtTime(m.ts));
@@ -276,11 +353,16 @@ function buildMsg(m, prev, next, c) {
   b.append(meta);
   if (!m.deleted) {
     const act = el('div', 'actions');
-    const rb = el('button', null, '↩'); rb.title = 'Reply'; rb.onclick = (e) => { e.stopPropagation(); setReply(m); };
+    const rb = el('button', null, '↩'); rb.title = 'Reply'; rb.onclick = (e) => { e.stopPropagation(); setReply(m); w.classList.remove('sel'); };
     act.append(rb);
-    if (mine) { const db = el('button', null, '🗑'); db.title = 'Delete'; db.onclick = (e) => { e.stopPropagation(); if (confirm('Delete this message for everyone?')) emit('delete', { chatId: m.chatId, id: m.id }); }; act.append(db); }
+    if (mine) {
+      const db = el('button', null, '🗑'); db.title = 'Delete'; db.onclick = (e) => { e.stopPropagation(); w.classList.remove('sel'); confirmModal('Delete message?', 'Delete this message for everyone?', 'Delete', () => emit('delete', { chatId: m.chatId, id: m.id })); }; act.append(db);
+    } else {
+      const fb = el('button', null, '⚑'); fb.title = 'Report'; fb.onclick = (e) => { e.stopPropagation(); w.classList.remove('sel'); reportDialog(m.from, m); }; act.append(fb);
+    }
     w.append(act);
     b.onclick = () => { document.querySelectorAll('.msg.sel').forEach((x) => x !== w && x.classList.remove('sel')); w.classList.toggle('sel'); };
+    attachSwipeToReply(w, m);
   }
   w.append(b);
   return w;
@@ -332,7 +414,7 @@ document.addEventListener('visibilitychange', markRead);
 
 /* ------------------------------ sending ------------------------------ */
 const input = $('#input');
-function autoGrow() { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 140) + 'px'; }
+function autoGrow() { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, isMobile() ? 110 : 140) + 'px'; }
 let typingOn = false, typingT;
 function sendTyping(on) { if (S.active && typingOn !== on) { typingOn = on; socket.emit('typing', { chatId: S.active, typing: on }); } }
 input.addEventListener('input', () => {
@@ -340,9 +422,11 @@ input.addEventListener('input', () => {
   if (input.value.trim()) { sendTyping(true); clearTimeout(typingT); typingT = setTimeout(() => sendTyping(false), 2500); } else sendTyping(false);
 });
 input.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.shiftKey && !(e.isComposing) && !(window.matchMedia('(pointer: coarse)').matches && window.innerWidth <= 760)) { e.preventDefault(); submit(); }
+  // desktop: Enter sends, Shift+Enter = new line. phones: Enter = new line, use the send button.
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !(window.matchMedia('(pointer: coarse)').matches && isMobile())) { e.preventDefault(); submit(); }
 });
-$('#sendBtn').onclick = submit;
+$('#sendBtn').onmousedown = (e) => e.preventDefault(); // keep the keyboard open on phones
+$('#sendBtn').onclick = () => submit();
 
 async function submit(image) {
   if (image instanceof Event) image = null;
@@ -351,7 +435,7 @@ async function submit(image) {
   if (!socket.connected) return toast('You are offline – reconnecting…');
   const payload = { chatId: S.active, text, image: image || null, replyTo: S.replyTo ? S.replyTo.id : null };
   input.value = ''; autoGrow(); clearTimeout(typingT); sendTyping(false); clearReply();
-  input.focus();
+  if (!isMobile()) input.focus();
   const r = await emit('send', payload);
   if (!r.ok) { toast(r.error || 'Failed to send'); if (!image) { input.value = text; autoGrow(); } }
 }
@@ -368,11 +452,12 @@ $('#replyCancel').onclick = clearReply;
 /* emoji */
 const EMOJI = '😀 😃 😄 😁 😆 😅 😂 🤣 😊 😇 🙂 😉 😍 🥰 😘 😋 😜 🤪 😎 🤩 🥳 😏 😒 😞 😔 😢 😭 😤 😡 🤯 😱 🤔 🤗 🤫 🙄 😴 🤤 😷 🤒 🥵 🥶 👍 👎 👌 ✌️ 🤞 🤝 🙏 👏 🙌 💪 👋 🤙 ☝️ 👀 🧠 ❤️ 🧡 💛 💚 💙 💜 🖤 💔 💯 🔥 ✨ ⭐ 🎉 🎁 🎂 🍕 🍔 🍟 ☕ 🍺 ⚽ 🎮 🎧 🚀 🌈 ☀️ 🌙 🐶 🐱 🦊 🐼 🐵 🦄 🌹'.split(' ');
 const panel = $('#emojiPanel');
-EMOJI.forEach((e) => { const b = el('button', null, e); b.type = 'button'; b.onclick = () => { const s = input.selectionStart; input.setRangeText(e, s, input.selectionEnd, 'end'); input.dispatchEvent(new Event('input')); input.focus(); }; panel.append(b); });
+EMOJI.forEach((e) => { const b = el('button', null, e); b.type = 'button'; b.onmousedown = (ev) => ev.preventDefault(); b.onclick = () => { const s = input.selectionStart; input.setRangeText(e, s, input.selectionEnd, 'end'); input.dispatchEvent(new Event('input')); }; panel.append(b); });
 $('#emojiBtn').onclick = (e) => { e.stopPropagation(); panel.classList.toggle('hidden'); };
 document.addEventListener('click', (e) => {
   if (!panel.contains(e.target)) panel.classList.add('hidden');
   if (!$('#menu').contains(e.target) && e.target.closest('#menuBtn') == null) $('#menu').classList.add('hidden');
+  if (!e.target.closest('.msg')) document.querySelectorAll('.msg.sel').forEach((x) => x.classList.remove('sel'));
 });
 
 /* images */
@@ -399,7 +484,8 @@ async function prepareImage(file) {
   const body = el('div'); const img = el('img'); img.src = data; img.style.cssText = 'max-width:100%;max-height:300px;border-radius:12px;display:block;margin:0 auto 10px';
   const cap = el('input'); cap.placeholder = 'Add a caption…'; cap.value = input.value; body.append(img, cap);
   modal('Send photo', body, [['Cancel'], ['Send', true, () => { input.value = cap.value; submit(data); }]]);
-  cap.focus(); cap.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); closeModal(); input.value = cap.value; submit(data); } };
+  if (!isMobile()) cap.focus();
+  cap.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); closeModal(); input.value = cap.value; submit(data); } };
 }
 function openLightbox(src) { const l = $('#lightbox'); l.querySelector('img').src = src; l.classList.remove('hidden'); }
 $('#lightbox').onclick = () => $('#lightbox').classList.add('hidden');
@@ -409,6 +495,7 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { $('#ligh
 socket.on('message', ({ message: m, chat }) => {
   if (!S.signedIn) return;
   const mine = m.from === S.me.name;
+  if (!mine && S.blocked.has(key(m.from))) return;
   const prev = S.chats.get(chat.id);
   if (!prev) S.chats.set(chat.id, chat);
   else Object.assign(prev, chat);
@@ -448,6 +535,7 @@ socket.on('msg:deleted', ({ chatId, id }) => {
   renderList();
 });
 socket.on('typing', ({ chatId, user, typing }) => {
+  if (S.blocked.has(key(user))) return;
   let t = S.typing.get(chatId); if (!t) S.typing.set(chatId, (t = new Map()));
   if (t.has(user)) clearTimeout(t.get(user));
   if (typing) t.set(user, setTimeout(() => { t.delete(user); updateHeader(); renderList(); }, 4000)); else t.delete(user);
@@ -460,12 +548,14 @@ socket.on('presence', ({ name, online, lastSeen }) => {
   for (const c of S.chats.values()) if (c.type === 'dm' && key(c.title) === key(name)) { c.peer.online = online; c.peer.lastSeen = lastSeen; }
   if (S.signedIn) { updateHeader(); renderList(); }
 });
-socket.on('user:new', (u) => {
-  S.users.set(key(u.name), u);
-  const lobby = S.chats.get('g:lobby'); if (lobby) lobby.members++;
-  if (S.signedIn) { renderList(); updateHeader(); }
+socket.on('user:new', (u) => { S.users.set(key(u.name), u); });
+socket.on('group:listed', (g) => { if (!S.chats.has(g.id)) S.groups.set(g.id, g); if (S.signedIn) renderList(); });
+socket.on('group:count', ({ id, members }) => {
+  const g = S.groups.get(id); if (g) g.members = members;
+  const c = S.chats.get(id); if (c) c.members = members;
+  if (S.signedIn) { if (S.active === id) updateHeader(); renderList(); }
 });
-socket.on('group:listed', (g) => { S.groups.set(g.id, g); if (S.signedIn) renderList(); });
+socket.on('group:gone', ({ id }) => { S.groups.delete(id); if (S.signedIn) renderList(); });
 
 function updateTitle() {
   const n = [...S.chats.values()].reduce((a, c) => a + (c.unread || 0), 0);
@@ -476,57 +566,7 @@ function notify(c, m) {
   try { const n = new Notification(c.type === 'group' ? `${m.from} in ${c.title}` : m.from, { body: m.text || '📷 Photo', tag: c.id }); n.onclick = () => { window.focus(); openChat(c.id); }; } catch (_) {}
 }
 
-/* ------------------------------ header buttons / modals ------------------------------ */
-$('#backBtn').onclick = () => { $('#app').classList.remove('in-chat'); S.active = null; $('#chat').classList.add('hidden'); $('#empty').classList.remove('hidden'); renderList(); };
-$('#leaveBtn').onclick = async () => {
-  const c = S.chats.get(S.active); if (!c || !confirm(`Leave "${c.title}"?`)) return;
-  const r = await emit('group:leave', { chatId: c.id });
-  if (!r.ok) return toast(r.error || 'Failed');
-  S.chats.delete(c.id); S.groups.set(r.listed.id, r.listed); $('#backBtn').click();
-};
-$('#chatAvatar').onclick = $('.chat-title').onclick = () => {
-  const c = S.chats.get(S.active); if (!c) return;
-  const b = el('div', 'profile'); const av = el('div', 'avatar'); avatar(av, c.title, c.type === 'group');
-  b.append(av, el('h3', null, c.title));
-  if (c.type === 'dm') { const u = S.users.get(key(c.title)) || c.peer; b.append(el('div', 'muted', u.online ? 'online' : fmtSeen(u.lastSeen))); if (u.bio) b.append(el('div', null, u.bio)); }
-  else { b.append(el('div', 'muted', c.members + ' members')); if (c.about) b.append(el('div', null, c.about)); }
-  modal('', b, [['Close', true]]);
-};
-$('#meBtn').onclick = () => {
-  const b = el('div', 'profile'); const av = el('div', 'avatar'); avatar(av, S.me.name);
-  const bio = el('input'); bio.placeholder = 'About you…'; bio.maxLength = 120; bio.value = S.me.bio || '';
-  b.append(av, el('h3', null, S.me.name), bio);
-  modal('Your profile', b, [['Close'], ['Save', true, async () => { S.me.bio = bio.value; await emit('profile:bio', { bio: bio.value }); toast('Saved'); }]]);
-};
-$('#menuBtn').onclick = (e) => { e.stopPropagation(); $('#menu').classList.toggle('hidden'); };
-$('#menu').onclick = async (e) => {
-  const act = e.target.dataset.act; if (!act) return; $('#menu').classList.add('hidden');
-  if (act === 'theme') { const d = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; document.documentElement.dataset.theme = d; localStorage.setItem('pc_theme', d); }
-  if (act === 'sound') { S.sound = !S.sound; localStorage.setItem('pc_sound', S.sound ? 'on' : 'off'); toast('Sounds ' + (S.sound ? 'on' : 'off')); }
-  if (act === 'logout') { await emit('auth:logout', { token: S.token }); localStorage.removeItem('pc_token'); localStorage.removeItem('pc_user'); location.reload(); }
-  if (act === 'newGroup') {
-    const body = el('div'); const n = el('input'); n.placeholder = 'Group name'; n.maxLength = 40; const a = el('input'); a.placeholder = 'Description (optional)'; a.maxLength = 120; body.append(n, a);
-    modal('New group', body, [['Cancel'], ['Create', true, async () => {
-      const r = await emit('group:create', { name: n.value, about: a.value });
-      if (!r.ok) { toast(r.error || 'Failed'); return false; }
-      S.chats.set(r.chat.id, r.chat); renderList(); openChat(r.chat.id); return true;
-    }]]); n.focus();
-  }
-  if (act === 'browse') {
-    const body = el('div'); const gs = [...S.groups.values()];
-    if (!gs.length) body.append(el('div', 'list-empty', 'No other public groups yet. Create one!'));
-    gs.forEach((g) => {
-      const row = el('div', 'group-row'); const av = el('div', 'avatar sm'); avatar(av, g.title, true);
-      const bd = el('div', 'body'); bd.append(el('b', null, g.title), el('span', 'muted', `${g.members} members${g.about ? ' · ' + g.about : ''}`));
-      const jb = el('button', 'action', 'Join'); jb.onclick = () => { closeModal(); joinGroup(g.id); };
-      row.append(av, bd, jb); body.append(row);
-    });
-    modal('Public groups', body, [['Close', true]]);
-  }
-  if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
-};
-
-let modalKeep = null;
+/* ------------------------------ modals ------------------------------ */
 function modal(title, body, buttons) {
   $('#modalTitle').textContent = title; $('#modalTitle').classList.toggle('hidden', !title);
   const mb = $('#modalBody'); mb.textContent = ''; mb.append(body);
@@ -540,9 +580,159 @@ function modal(title, body, buttons) {
 }
 function closeModal() { $('#modal').classList.add('hidden'); }
 $('#modal').onclick = (e) => { if (e.target.id === 'modal') closeModal(); };
+function opt(parent, label, fn, danger) { const b = el('button', 'opt' + (danger ? ' danger' : ''), label); b.onclick = fn; parent.append(b); return b; }
+function confirmModal(title, text, okLabel, fn) {
+  modal(title, el('p', 'muted', text), [['Cancel'], [okLabel, true, fn]]);
+}
+
+/* ---- people / groups ---- */
+function peopleDialog() {
+  $('#menu').classList.add('hidden');
+  const body = el('div');
+  const q = el('input'); q.placeholder = 'Search people…'; q.autocomplete = 'off';
+  const chips = el('div', 'chips');
+  const g1 = el('button', 'chip', '👥 New group'); g1.onclick = () => { closeModal(); newGroupDialog(); };
+  const g2 = el('button', 'chip', '🔎 Browse groups'); g2.onclick = () => { closeModal(); browseDialog(); };
+  chips.append(g1, g2);
+  const list = el('div');
+  const draw = () => {
+    list.textContent = '';
+    const s = key(q.value.trim());
+    const us = [...S.users.values()].filter((u) => key(u.name) !== key(S.me.name) && !S.blocked.has(key(u.name)) && (!s || key(u.name).includes(s)))
+      .sort((a, b) => (b.online - a.online) || a.name.localeCompare(b.name)).slice(0, 60);
+    if (!us.length) list.append(el('div', 'list-empty', s ? 'Nobody found' : 'No other users yet. Share the link with friends!'));
+    us.forEach((u) => {
+      const row = el('div', 'who-row'); const av = el('div', 'avatar sm'); avatar(av, u.name);
+      const bd = el('div', 'body'); bd.append(el('b', null, u.name), el('span', 'muted', u.online ? 'online' : fmtSeen(u.lastSeen)));
+      row.append(av, bd); row.onclick = () => { closeModal(); startDM(u.name); }; list.append(row);
+    });
+  };
+  q.oninput = draw; draw();
+  body.append(q, chips, list);
+  modal('New chat', body, [['Close']]);
+}
+function newGroupDialog() {
+  const body = el('div'); const n = el('input'); n.placeholder = 'Group name'; n.maxLength = 40; const a = el('input'); a.placeholder = 'Description (optional)'; a.maxLength = 120; body.append(n, a);
+  modal('New group', body, [['Cancel'], ['Create', true, async () => {
+    const r = await emit('group:create', { name: n.value, about: a.value });
+    if (!r.ok) { toast(r.error || 'Failed'); return false; }
+    S.chats.set(r.chat.id, r.chat); renderList(); openChat(r.chat.id); return true;
+  }]]);
+  if (!isMobile()) n.focus();
+}
+function browseDialog() {
+  $('#menu').classList.add('hidden');
+  const body = el('div'); const gs = [...S.groups.values()];
+  if (!gs.length) body.append(el('div', 'list-empty', 'No other public groups. Create one!'));
+  gs.forEach((g) => {
+    const row = el('div', 'group-row'); const av = el('div', 'avatar sm'); avatar(av, g.title, true);
+    const bd = el('div', 'body'); bd.append(el('b', null, g.title), el('span', 'muted', `${g.members} members${g.about ? ' · ' + g.about : ''}`));
+    const jb = el('button', 'action', 'Join'); jb.onclick = () => { closeModal(); joinGroup(g.id); };
+    row.append(av, bd, jb); body.append(row);
+  });
+  modal('Public groups', body, [['Close', true]]);
+}
+function leaveGroup(c) {
+  confirmModal(`Leave "${c.title}"?`, 'You can rejoin public groups anytime from Browse groups.', 'Leave', async () => {
+    const r = await emit('group:leave', { chatId: c.id });
+    if (!r.ok) return toast(r.error || 'Failed');
+    S.chats.delete(c.id); S.msgs.delete(c.id);
+    if (r.listed) S.groups.set(r.listed.id, r.listed);
+    if (S.active === c.id) backToList(); else renderList();
+    renderList(); updateTitle(); toast('You left ' + c.title);
+  });
+}
+
+/* ---- people: profile, block, report ---- */
+async function applyBlock(name, on) {
+  const r = await emit(on ? 'block' : 'unblock', { username: name });
+  if (!r.ok) return toast(r.error || 'Failed');
+  closeModal();
+  toast(on ? `${name} blocked` : `${name} unblocked`);
+  await startApp(); // reload lists with the new block state
+}
+function setBlocked(name, on) {
+  if (!on) return applyBlock(name, false);
+  confirmModal(`Block ${name}?`, "You won't receive their messages and they can't message you.", 'Block', () => applyBlock(name, true));
+}
+function userSheet(name) {
+  const k = key(name);
+  const u = S.users.get(k) || { name, online: false };
+  const isMe = k === key(S.me.name);
+  const activeChat = S.chats.get(S.active);
+  const alreadyInDM = !!(activeChat && activeChat.type === 'dm' && key(activeChat.title) === k);
+  const b = el('div', 'profile'); const av = el('div', 'avatar'); avatar(av, u.name);
+  b.append(av, el('h3', null, u.name));
+  if (!S.blocked.has(k)) b.append(el('div', 'muted', u.online ? 'online' : fmtSeen(u.lastSeen)));
+  if (u.bio) b.append(el('div', null, u.bio));
+  if (!isMe) {
+    const o = el('div', 'opts');
+    if (!S.blocked.has(k) && !alreadyInDM) opt(o, '💬 Send message', () => { closeModal(); startDM(u.name); });
+    if (S.blocked.has(k)) opt(o, '✅ Unblock', () => setBlocked(u.name, false));
+    else opt(o, '🚫 Block', () => setBlocked(u.name, true), true);
+    opt(o, '⚑ Report', () => reportDialog(u.name), true);
+    b.append(o);
+  }
+  modal('', b, [['Close', true]]);
+}
+function reportDialog(name, m) {
+  const b = el('div'); b.append(el('p', 'muted', `Why are you reporting ${name}?`));
+  const o = el('div', 'opts');
+  ['Spam', 'Harassment or bullying', 'Inappropriate content', 'Something else'].forEach((reason) => opt(o, reason, async () => {
+    const r = await emit('report', { username: name, chatId: S.active, messageId: m ? m.id : null, reason });
+    closeModal();
+    toast(r.ok ? 'Report sent. Thank you! You can also block this user.' : (r.error || 'Could not send report'));
+  }));
+  b.append(o);
+  modal('Report ' + name, b, [['Cancel']]);
+}
+function blockedDialog() {
+  const b = el('div');
+  if (!S.blocked.size) b.append(el('div', 'list-empty', 'You have not blocked anyone.'));
+  [...S.blocked].forEach((k) => {
+    const name = (S.users.get(k) || { name: k }).name;
+    const row = el('div', 'group-row'); const av = el('div', 'avatar sm'); avatar(av, name);
+    const bd = el('div', 'body'); bd.append(el('b', null, name));
+    const ub = el('button', 'action', 'Unblock'); ub.onclick = () => setBlocked(name, false);
+    row.append(av, bd, ub); b.append(row);
+  });
+  modal('Blocked users', b, [['Close', true]]);
+}
+function chatSheet() {
+  const c = S.chats.get(S.active); if (!c) return;
+  if (c.type === 'dm') { if (key(c.title) === key(S.me.name)) return; return userSheet(c.title); }
+  const b = el('div', 'profile'); const av = el('div', 'avatar'); avatar(av, c.title, true);
+  b.append(av, el('h3', null, c.title), el('div', 'muted', c.members + (c.members === 1 ? ' member' : ' members')));
+  if (c.about) b.append(el('div', null, c.about));
+  const o = el('div', 'opts'); opt(o, '🚪 Leave group', () => leaveGroup(c), true); b.append(o);
+  modal('', b, [['Close', true]]);
+}
+$('#chatMenuBtn').onclick = chatSheet;
+$('#chatAvatar').onclick = chatSheet;
+$('.chat-title').onclick = chatSheet;
+$('#unblockBtn').onclick = () => { const c = S.chats.get(S.active); if (c) setBlocked(c.title, false); };
+
+$('#meBtn').onclick = () => {
+  const b = el('div', 'profile'); const av = el('div', 'avatar'); avatar(av, S.me.name);
+  const bio = el('input'); bio.placeholder = 'About you…'; bio.maxLength = 120; bio.value = S.me.bio || '';
+  b.append(av, el('h3', null, S.me.name), bio);
+  modal('Your profile', b, [['Close'], ['Save', true, async () => { S.me.bio = bio.value; await emit('profile:bio', { bio: bio.value }); toast('Saved'); }]]);
+};
+$('#menuBtn').onclick = (e) => { e.stopPropagation(); $('#menu').classList.toggle('hidden'); };
+$('#menu').onclick = async (e) => {
+  const act = e.target.dataset.act; if (!act) return; $('#menu').classList.add('hidden');
+  if (act === 'theme') { const d = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; document.documentElement.dataset.theme = d; localStorage.setItem('pc_theme', d); }
+  if (act === 'sound') { S.sound = !S.sound; localStorage.setItem('pc_sound', S.sound ? 'on' : 'off'); toast('Sounds ' + (S.sound ? 'on' : 'off')); }
+  if (act === 'logout') { await emit('auth:logout', { token: S.token }); localStorage.removeItem('pc_token'); localStorage.removeItem('pc_user'); location.reload(); }
+  if (act === 'people') peopleDialog();
+  if (act === 'newGroup') newGroupDialog();
+  if (act === 'browse') browseDialog();
+  if (act === 'blocked') blockedDialog();
+  if ('Notification' in window && Notification.permission === 'default' && !isMobile()) Notification.requestPermission();
+};
 
 /* ------------------------------ boot ------------------------------ */
 const savedTheme = localStorage.getItem('pc_theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
 document.documentElement.dataset.theme = savedTheme;
-setInterval(() => { if (S.signedIn) { updateHeader(); } }, 60000);
+setInterval(() => { if (S.signedIn) updateHeader(); }, 60000);
 })();
