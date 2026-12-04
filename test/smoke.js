@@ -1,4 +1,5 @@
-// End-to-end smoke test: two users chat via DM + lobby. Run: node test/smoke.js (server must be running)
+// End-to-end smoke test: DMs, opt-in groups + leaving, blocking & reporting.
+// Run: node test/smoke.js (server must be running)
 const { io } = require('socket.io-client');
 const URL = process.env.URL || 'http://localhost:3000';
 const emit = (s, ev, d) => new Promise((r) => s.emit(ev, d, r));
@@ -15,8 +16,28 @@ const assert = (c, m) => { if (!c) { console.error('FAIL:', m); process.exit(1);
   assert(!(await emit(a, 'auth:login', { username: 'alice_' + sfx, password: 'nope' })).ok, 'wrong password rejected');
 
   const boot = await emit(a, 'bootstrap');
-  assert(boot.ok && boot.chats.some((c) => c.id === 'g:lobby'), 'bootstrap contains lobby');
+  assert(boot.ok && !boot.chats.some((c) => c.id === 'g:lobby'), 'new user is NOT auto-added to Everyone lobby');
+  assert(boot.groups.some((g) => g.id === 'g:lobby'), 'Everyone lobby is available in public groups');
 
+  // Cannot post to lobby before joining, can join, post, and leave
+  assert(!(await emit(b, 'send', { chatId: 'g:lobby', text: 'sneak' })).ok, 'cannot post to lobby before joining');
+  const joined = await emit(b, 'group:join', { chatId: 'g:lobby' });
+  assert(joined.ok && joined.chat.id === 'g:lobby', 'join Everyone lobby');
+  const lob = await emit(b, 'send', { chatId: 'g:lobby', text: 'hello everyone' });
+  assert(lob.ok, 'post message after joining lobby');
+  const leftLobby = await emit(b, 'group:leave', { chatId: 'g:lobby' });
+  assert(leftLobby.ok, 'leave Everyone lobby');
+  assert(!(await emit(b, 'send', { chatId: 'g:lobby', text: 'after leave' })).ok, 'cannot post after leaving lobby');
+
+  // Custom group create, join, leave
+  const grp = await emit(a, 'group:create', { name: 'Testers ' + sfx, about: 'Testing group' });
+  assert(grp.ok, 'create custom group');
+  assert((await emit(b, 'group:join', { chatId: grp.chat.id })).ok, 'bob joins custom group');
+  assert((await emit(a, 'group:leave', { chatId: grp.chat.id })).ok, 'creator leaves custom group');
+  const lastLeave = await emit(b, 'group:leave', { chatId: grp.chat.id });
+  assert(lastLeave.ok && lastLeave.listed === null, 'empty custom group cleaned up when last member leaves');
+
+  // DM flow
   const dm = await emit(a, 'dm:open', { username: 'bob_' + sfx });
   assert(dm.ok, 'open DM');
   const got = new Promise((r) => b.once('message', r));
@@ -39,8 +60,17 @@ const assert = (c, m) => { if (!c) { console.error('FAIL:', m); process.exit(1);
   const reply = await emit(b, 'send', { chatId: dm.chat.id, text: 'hi!', replyTo: sent.message.id });
   assert(reply.message.reply && reply.message.reply.text.startsWith('Hello'), 'reply quote attached');
 
-  const lob = await emit(b, 'send', { chatId: 'g:lobby', text: 'hello everyone' });
-  assert(lob.ok, 'lobby message');
+  // Report & Block / Unblock
+  const rep = await emit(a, 'report', { username: 'bob_' + sfx, chatId: dm.chat.id, messageId: reply.message.id, reason: 'Spam' });
+  assert(rep.ok, 'report user/message');
+  const blk = await emit(a, 'block', { username: 'bob_' + sfx });
+  assert(blk.ok, 'alice blocks bob');
+  assert(!(await emit(b, 'send', { chatId: dm.chat.id, text: 'blocked msg' })).ok, 'blocked user cannot send DM');
+  assert(!(await emit(a, 'send', { chatId: dm.chat.id, text: 'msg while blocking' })).ok, 'blocker cannot send DM without unblocking');
+  const unblk = await emit(a, 'unblock', { username: 'bob_' + sfx });
+  assert(unblk.ok, 'alice unblocks bob');
+  assert((await emit(b, 'send', { chatId: dm.chat.id, text: 'unblocked!' })).ok, 'DM works again after unblock');
+
   const bad = await emit(a, 'send', { chatId: 'dm:' + ['x', 'y'].join('|'), text: 'sneaky' });
   assert(!bad.ok, 'cannot post into chats you are not in');
   const img = await emit(a, 'send', { chatId: dm.chat.id, text: '', image: 'data:text/html;base64,AAAA' });
