@@ -1,10 +1,8 @@
 # Pulse Chat
 
-A real-time chat web app in the style of Telegram / WhatsApp.
+A real-time chat web app in the style of Telegram / WhatsApp, optimized for both mobile phones (PWA-ready) and desktop.
 
-**Features:** accounts, private 1‑to‑1 chats, public group chats (incl. a global "Everyone" lobby), online / last seen,
-typing indicators, ✓ sent / ✓✓ delivered / blue ✓✓ read receipts, unread badges, replies, photo sharing,
-emoji picker, delete for everyone, dark mode, desktop notifications, mobile-friendly layout. Messages persist in `data/db.json`.
+**Features:** accounts, private 1‑to‑1 chats, opt-in public group chats (join & leave any group anytime), user blocking & reporting, online / last seen, typing indicators, ✓ sent / ✓✓ delivered / blue ✓✓ read receipts, unread badges, swipe-to-reply on mobile, photo sharing, emoji picker, delete for everyone, dark mode, desktop notifications. Messages persist in `data/db.json`.
 
 ## Run
 
@@ -13,13 +11,11 @@ npm install
 npm start          # http://localhost:3000
 ```
 
-The server prints a "On your network" URL – anyone on the same Wi‑Fi can open it.
+The server prints an "On your network" URL – anyone on the same Wi‑Fi can open it.
 
-## Let *everyone* use it (public internet)
+## Moderation
 
-* **Quick share from your PC:** `npx cloudflared tunnel --url http://localhost:3000` (or `ngrok http 3000`) gives you a public https link.
-* **Permanent hosting:** deploy this folder to any Node host (Render, Railway, Fly.io, a VPS). Start command: `npm start`.
-  Set `DATA_DIR` to a persistent disk/volume so accounts and messages survive restarts. `PORT` is read from the environment.
+Users can block or report anyone from a chat header (`⋮`) or message action pill (`⚑`). Set `ADMIN_KEY` in the environment to inspect submitted reports at `/admin/reports?key=<ADMIN_KEY>`.
 
 ## Test
 
